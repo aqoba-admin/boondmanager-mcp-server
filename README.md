@@ -577,6 +577,20 @@ export BOOND_BASE_URL="https://votre-instance.boondmanager.com/api"
 
 Par defaut, l'URL est `https://ui.boondmanager.com/api`.
 
+### Fournisseur d'en-tetes d'authentification externe (optionnel)
+
+Quand il est configure, le client HTTP recupere ses en-tetes d'authentification aupres d'un endpoint HTTP externe, en plus de (ou devant) l'authentification integree, et retombe sur l'authentification integree si l'endpoint externe echoue. Cas d'usage : passerelle d'entreprise / SSO, broker centralise de jetons ou d'identifiants, identifiants ephemeres a rotation. Les en-tetes renvoyes sont opaques : le serveur ne les interprete pas, il les transmet tels quels.
+
+L'endpoint est appele en `GET` avec `Authorization: Bearer <secret>` et doit repondre `200` avec un corps JSON `{ "headers": { "<nom>": "<valeur>", … } }`. Le resultat est mis en cache pendant la duree de vie configuree. Un statut non-200, une erreur reseau ou un corps invalide declenchent le repli sur l'authentification integree ; un `401` de BoondManager sur les en-tetes delegues declenche une nouvelle tentative avec l'authentification integree.
+
+Les deux variables `URL` et `SECRET` doivent etre toutes les deux definies pour activer le fournisseur ; sinon le comportement est inchange.
+
+| Variable | Defaut | Description |
+|----------|--------|-------------|
+| `BOOND_AUTH_PROVIDER_URL` | _(aucune)_ | URL de l'endpoint qui renvoie les en-tetes d'authentification. |
+| `BOOND_AUTH_PROVIDER_SECRET` | _(aucune)_ | Secret envoye a l'endpoint en `Authorization: Bearer <secret>`. |
+| `BOOND_AUTH_PROVIDER_TTL_SECONDS` | `300` | Duree de vie du cache des en-tetes delegues, en secondes. |
+
 ### Delai d'expiration HTTP
 
 Chaque requete vers l'API BoondManager expire au bout de **30 secondes** par defaut. Pour les tenants lents ou des rapports volumineux, augmenter via :
