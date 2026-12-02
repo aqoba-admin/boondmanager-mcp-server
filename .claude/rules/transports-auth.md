@@ -163,6 +163,35 @@ per-request).
 
 JWT travels in `X-Jwt-Client-Boondmanager`, BasicAuth in `Authorization`.
 
+### External auth header provider (optional, in front of the built-in auth)
+
+An optional provider that fetches opaque auth headers from an external HTTP
+endpoint and forwards them verbatim on the BoondManager request, with the
+built-in auth as a fallback. Legitimate deployments: a corporate gateway / SSO,
+a central credential / token broker, rotating short-lived credentials. The
+headers are opaque to the server — it never inspects or interprets them.
+
+Env vars (both read through `src/config/env.ts`):
+
+| Var | Default | Purpose |
+|-----|---------|---------|
+| `BOOND_AUTH_PROVIDER_URL` | (none) | Endpoint returning the auth headers (`readUrl`). |
+| `BOOND_AUTH_PROVIDER_SECRET` | (none) | Secret sent to the endpoint as `Authorization: Bearer <secret>` (`readString`). |
+| `BOOND_AUTH_PROVIDER_TTL_SECONDS` | `300` | Cache lifetime of the delegated headers (`readPositiveInt`). |
+
+Both URL and SECRET must be set to enable it; otherwise behaviour is unchanged.
+`initClient()` builds the base provider (the jwt/token/basic selection) exactly
+as before, then — when both vars are set — wraps it as
+`auth: withFallback(delegatedAuth({ url, secret, ttlMs }), base)` and records
+`fallbackAuth: base`. `delegatedAuth` (`src/services/http/auth.ts`) GETs the URL
+with `Authorization: Bearer <secret>`, expects `{ "headers": { … } }`, caches
+the headers until `now + ttlMs`, and **throws** on a non-200, a network error or
+an invalid body so `withFallback` takes over. The `fallbackAuth` is a second
+line of defence used by `send()` on a 401 (see `http-client.md`). The same
+wrapping (`wrapWithDelegatedProvider`) is applied to `initClientWithAuth` (the
+OAuth HTTP path), so the provider can also sit in front of the per-request OAuth
+Bearer, which then becomes the `fallbackAuth` used on a 401.
+
 ### http transport (OAuth2 — protected resource model)
 
 The HTTP server is an **OAuth2 protected resource** (per the MCP

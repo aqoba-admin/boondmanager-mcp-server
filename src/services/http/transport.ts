@@ -13,7 +13,7 @@
  */
 import { readPositiveInt } from "../../config/env.js";
 import { DEFAULT_HTTP_TIMEOUT_MS } from "../../constants.js";
-import type { JsonApiResponse } from "../../types.js";
+import type { AuthHeader, JsonApiResponse } from "../../types.js";
 import { getConfig } from "./auth.js";
 import { BoondApiError, formatApiError, nonJsonResponseError, timeoutError } from "./errors.js";
 import { getRateLimiter } from "./rate-limit.js";
@@ -35,6 +35,11 @@ export type HttpMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
  */
 export function resolveTimeoutMs(): number {
   return readPositiveInt("BOOND_HTTP_TIMEOUT_MS", DEFAULT_HTTP_TIMEOUT_MS);
+}
+
+/** Normalise an auth provider's result (one header or several) to an array. */
+function toAuthHeaders(result: AuthHeader | AuthHeader[]): AuthHeader[] {
+  return Array.isArray(result) ? result : [result];
 }
 
 /** True when an error from fetch() came from an AbortSignal firing. */
@@ -137,7 +142,7 @@ export interface SendOptions {
  */
 export async function send(path: string, options: SendOptions = {}): Promise<Response> {
   const method = options.method ?? "GET";
-  const { baseUrl, auth } = getConfig();
+  const { baseUrl, auth, fallbackAuth } = getConfig();
   const url = resolveApiUrl(baseUrl, path);
   applyQuery(url, options.query);
 
@@ -157,6 +162,12 @@ export async function send(path: string, options: SendOptions = {}): Promise<Res
   };
 
   let lastError: Error | undefined;
+  // The provider in use for this call. A single 401 from the primary provider
+  // switches it to `fallbackAuth` (the built-in auth behind an external header
+  // provider) and retries the same attempt once, without spending the retry
+  // budget.
+  let provider = auth;
+  let usedFallback = false;
 
   for (let attempt = 0; attempt < totalAttempts; attempt++) {
     throwIfCancelled(signal, method, path);
@@ -172,9 +183,9 @@ export async function send(path: string, options: SendOptions = {}): Promise<Res
       }
     }
 
-    const authHeader = await auth();
+    const authHeaders = toAuthHeaders(await provider());
     const headers: Record<string, string> = {
-      [authHeader.name]: authHeader.value,
+      ...Object.fromEntries(authHeaders.map((h) => [h.name, h.value])),
       ...correlationHeaders,
       ...options.headers,
     };
@@ -213,6 +224,17 @@ export async function send(path: string, options: SendOptions = {}): Promise<Res
     if (response && response.ok) {
       logger.debug({ ...logFields, status: response.status }, "boondmanager request");
       return response;
+    }
+
+    // A 401 from the primary provider: switch to the built-in fallback auth and
+    // retry this same attempt once, without consuming the retry budget. Guarded
+    // by `usedFallback` so it can only happen a single time per call.
+    if (response && response.status === 401 && fallbackAuth && !usedFallback) {
+      provider = fallbackAuth;
+      usedFallback = true;
+      logger.debug({ ...logFields, status: 401 }, "boondmanager request retried with fallback auth");
+      attempt--;
+      continue;
     }
 
     let attemptError: Error;

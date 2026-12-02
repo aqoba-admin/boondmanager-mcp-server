@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { initClient, resetClientForTests } from "./auth.js";
+import { initClient, initClientWithAuth, resetClientForTests } from "./auth.js";
 import { resetRateLimiterForTests } from "./rate-limit.js";
 import {
   resolveTimeoutMs,
@@ -416,5 +416,110 @@ describe("one send path for JSON, binary and multipart (#239)", () => {
     expect(err).toBeInstanceOf(Error);
     expect((err as Error).message).toMatch(/not JSON[\s\S]*Endpoint: GET \/candidates/);
     expect((err as Error).cause).toBeInstanceOf(SyntaxError);
+  });
+});
+
+describe("external auth header provider in send()", () => {
+  const originalEnv = { ...process.env };
+
+  beforeEach(() => {
+    delete process.env.BOOND_USER_TOKEN;
+    delete process.env.BOOND_CLIENT_TOKEN;
+    delete process.env.BOOND_CLIENT_KEY;
+    delete process.env.BOOND_USER;
+    delete process.env.BOOND_PASSWORD;
+    delete process.env.BOOND_AUTH_PROVIDER_URL;
+    delete process.env.BOOND_AUTH_PROVIDER_SECRET;
+    delete process.env.BOOND_AUTH_PROVIDER_TTL_SECONDS;
+    process.env.BOOND_HTTP_MAX_RETRIES = "0";
+    process.env.BOOND_HTTP_RATE_LIMIT_RPS = "0";
+    resetRateLimiterForTests();
+    resetClientForTests();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    process.env = { ...originalEnv };
+    resetRateLimiterForTests();
+    resetClientForTests();
+  });
+
+  const emptyPage = () => ({
+    ok: true,
+    status: 200,
+    headers: new Headers({ "content-length": "10" }),
+    json: () => Promise.resolve({ data: [] }),
+  });
+
+  it("applies every header returned by a multi-header provider to the fetch", async () => {
+    initClientWithAuth(async () => [
+      { name: "X-A", value: "1" },
+      { name: "X-B", value: "2" },
+    ]);
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(emptyPage()));
+
+    await apiRequest("/application/current-user");
+    const headers = (vi.mocked(fetch).mock.calls[0][1] as RequestInit).headers as Record<string, string>;
+    expect(headers["X-A"]).toBe("1");
+    expect(headers["X-B"]).toBe("2");
+  });
+
+  it("retries once with the fallback auth on a 401 from the primary provider", async () => {
+    process.env.BOOND_API_TOKEN = "base-token";
+    process.env.BOOND_AUTH_PROVIDER_URL = "https://gateway.test/auth";
+    process.env.BOOND_AUTH_PROVIDER_SECRET = "s";
+    const fetchMock = vi.fn((url: unknown, opts: unknown) => {
+      if (String(url) === "https://gateway.test/auth") {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () => Promise.resolve({ headers: { "X-Opaque": "gw" } }),
+        });
+      }
+      const h = (opts as RequestInit).headers as Record<string, string>;
+      if (h["X-Jwt-Client-Boondmanager"] === "base-token") return Promise.resolve(emptyPage());
+      return Promise.resolve({
+        ok: false,
+        status: 401,
+        statusText: "Unauthorized",
+        headers: new Headers(),
+        text: () => Promise.resolve(""),
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    initClient();
+
+    await expect(apiRequest("/application/current-user")).resolves.toEqual({ data: [] });
+    const boondCalls = fetchMock.mock.calls.filter((c) => String(c[0]).includes("/application/current-user"));
+    expect(boondCalls).toHaveLength(2);
+    const firstHeaders = (boondCalls[0]![1] as RequestInit).headers as Record<string, string>;
+    const secondHeaders = (boondCalls[1]![1] as RequestInit).headers as Record<string, string>;
+    expect(firstHeaders["X-Opaque"]).toBe("gw");
+    expect(secondHeaders["X-Jwt-Client-Boondmanager"]).toBe("base-token");
+  });
+
+  it("does not use the fallback when the primary auth succeeds", async () => {
+    process.env.BOOND_API_TOKEN = "base-token";
+    process.env.BOOND_AUTH_PROVIDER_URL = "https://gateway.test/auth";
+    process.env.BOOND_AUTH_PROVIDER_SECRET = "s";
+    const fetchMock = vi.fn((url: unknown) => {
+      if (String(url) === "https://gateway.test/auth") {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () => Promise.resolve({ headers: { "X-Opaque": "gw" } }),
+        });
+      }
+      return Promise.resolve(emptyPage());
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    initClient();
+
+    await apiRequest("/application/current-user");
+    const boondCalls = fetchMock.mock.calls.filter((c) => String(c[0]).includes("/application/current-user"));
+    expect(boondCalls).toHaveLength(1);
+    const headers = (boondCalls[0]![1] as RequestInit).headers as Record<string, string>;
+    expect(headers["X-Opaque"]).toBe("gw");
+    expect(headers["X-Jwt-Client-Boondmanager"]).toBeUndefined();
   });
 });

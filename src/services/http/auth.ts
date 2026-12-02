@@ -6,9 +6,9 @@
  * the request is sent as; nothing here sends anything.
  */
 import { createHmac } from "crypto";
-import { readString, readUrl } from "../../config/env.js";
+import { readPositiveInt, readString, readUrl } from "../../config/env.js";
 import { DEFAULT_BASE_URL } from "../../constants.js";
-import type { BoondAuthProvider, BoondConfig } from "../../types.js";
+import type { AuthHeader, BoondAuthProvider, BoondConfig } from "../../types.js";
 import { oauthContext } from "../oauth.js";
 
 let config: BoondConfig | null = null;
@@ -97,6 +97,77 @@ function jwtAuth(
     });
 }
 
+/**
+ * External auth header provider. Fetches opaque auth headers from an external
+ * HTTP endpoint instead of (or in front of) the built-in auth.
+ *
+ * The endpoint is called with `Authorization: Bearer <secret>` and must answer
+ * `200` with a JSON body `{ "headers": { "<name>": "<value>", … } }`. The
+ * returned headers are opaque to this server: it never inspects or interprets
+ * them, it only forwards them verbatim on the BoondManager request. The result
+ * is cached until `now + ttlMs` and refetched when it expires.
+ *
+ * On a non-200 status, a network error, or a missing / invalid `headers`
+ * object, this provider **throws** so a surrounding `withFallback` can take
+ * over with the built-in auth.
+ *
+ * Legitimate deployments: a corporate gateway / SSO, a central credential or
+ * token broker, rotating short-lived credentials.
+ */
+export function delegatedAuth(opts: { url: string; secret: string; ttlMs: number }): BoondAuthProvider {
+  let cache: { headers: AuthHeader[]; expiresAt: number } | undefined;
+
+  return async () => {
+    const now = Date.now();
+    if (cache && now < cache.expiresAt) {
+      return cache.headers;
+    }
+
+    const response = await fetch(opts.url, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${opts.secret}`, Accept: "application/json" },
+    });
+    if (!response.ok) {
+      throw new Error(`External auth header provider returned HTTP ${response.status}`);
+    }
+
+    const body = (await response.json()) as unknown;
+    const headersMap = body && typeof body === "object" ? (body as { headers?: unknown }).headers : undefined;
+    if (!headersMap || typeof headersMap !== "object") {
+      throw new Error('External auth header provider response is missing a "headers" object');
+    }
+
+    const headers: AuthHeader[] = [];
+    for (const [name, value] of Object.entries(headersMap as Record<string, unknown>)) {
+      if (typeof value !== "string") {
+        throw new Error(`External auth header provider returned a non-string value for header "${name}"`);
+      }
+      headers.push({ name, value });
+    }
+    if (headers.length === 0) {
+      throw new Error('External auth header provider returned an empty "headers" object');
+    }
+
+    cache = { headers, expiresAt: now + opts.ttlMs };
+    return headers;
+  };
+}
+
+/**
+ * Wrap two providers so that, when `primary` throws, `fallback` is used
+ * instead. Lets the built-in auth back up an external header provider that is
+ * unreachable or misbehaving.
+ */
+export function withFallback(primary: BoondAuthProvider, fallback: BoondAuthProvider): BoondAuthProvider {
+  return async () => {
+    try {
+      return await primary();
+    } catch {
+      return await fallback();
+    }
+  };
+}
+
 export function initClient(): void {
   const baseUrl = readUrl("BOOND_BASE_URL") ?? DEFAULT_BASE_URL;
 
@@ -118,23 +189,47 @@ export function initClient(): void {
   const user = readString("BOOND_USER");
   const password = readString("BOOND_PASSWORD");
 
-  let auth: BoondAuthProvider;
+  let base: BoondAuthProvider;
 
   if (userToken && clientToken && clientKey) {
     const ttlRaw = readString("BOOND_JWT_TTL_SECONDS");
     const ttlSeconds = ttlRaw ? Number(ttlRaw) : undefined;
-    auth = jwtAuth(userToken, clientToken, clientKey, Number.isFinite(ttlSeconds) ? ttlSeconds : undefined);
+    base = jwtAuth(userToken, clientToken, clientKey, Number.isFinite(ttlSeconds) ? ttlSeconds : undefined);
   } else if (token) {
-    auth = staticAuth(JWT_HEADER_NAME, token);
+    base = staticAuth(JWT_HEADER_NAME, token);
   } else if (user && password) {
-    auth = staticAuth("Authorization", `Basic ${Buffer.from(`${user}:${password}`).toString("base64")}`);
+    base = staticAuth("Authorization", `Basic ${Buffer.from(`${user}:${password}`).toString("base64")}`);
   } else {
     throw new Error(
       "Authentication required. Set BOOND_USER_TOKEN + BOOND_CLIENT_TOKEN + BOOND_CLIENT_KEY, or BOOND_API_TOKEN, or both BOOND_USER and BOOND_PASSWORD."
     );
   }
 
-  config = { baseUrl, auth };
+  config = { baseUrl, ...wrapWithDelegatedProvider(base) };
+}
+
+/**
+ * Wrap a base auth provider with the optional external auth header provider.
+ * When `BOOND_AUTH_PROVIDER_URL` and `BOOND_AUTH_PROVIDER_SECRET` are both set,
+ * the delegated provider is tried first and `base` backs it up — both when the
+ * delegated fetch fails (`withFallback`) and when BoondManager answers 401
+ * (`fallbackAuth`, handled in `send()`). Otherwise the base provider is used
+ * as-is. Applied to both the env-based path (`initClient`) and the OAuth HTTP
+ * path (`initClientWithAuth`), so a deployment can put a gateway / broker in
+ * front of either.
+ */
+function wrapWithDelegatedProvider(base: BoondAuthProvider): {
+  auth: BoondAuthProvider;
+  fallbackAuth?: BoondAuthProvider;
+} {
+  const providerUrl = readUrl("BOOND_AUTH_PROVIDER_URL");
+  const providerSecret = readString("BOOND_AUTH_PROVIDER_SECRET");
+  if (providerUrl && providerSecret) {
+    const ttlMs = readPositiveInt("BOOND_AUTH_PROVIDER_TTL_SECONDS", 300) * 1000;
+    const delegated = delegatedAuth({ url: providerUrl, secret: providerSecret, ttlMs });
+    return { auth: withFallback(delegated, base), fallbackAuth: base };
+  }
+  return { auth: base };
 }
 
 /**
@@ -158,10 +253,8 @@ export function hasEnvCredentials(): boolean {
  * transparently per request rather than baked in at startup).
  */
 export function initClientWithAuth(auth: BoondAuthProvider, baseUrl?: string): void {
-  config = {
-    baseUrl: baseUrl ?? readUrl("BOOND_BASE_URL") ?? DEFAULT_BASE_URL,
-    auth,
-  };
+  const resolvedBaseUrl = baseUrl ?? readUrl("BOOND_BASE_URL") ?? DEFAULT_BASE_URL;
+  config = { baseUrl: resolvedBaseUrl, ...wrapWithDelegatedProvider(auth) };
 }
 
 /** Test helper — reset the cached config so the next call re-initialises. */

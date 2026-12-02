@@ -1,9 +1,25 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { oauthContextAuth, buildJwt, initClient, initClientWithAuth, resetClientForTests } from "./auth.js";
+import {
+  oauthContextAuth,
+  buildJwt,
+  delegatedAuth,
+  withFallback,
+  initClient,
+  initClientWithAuth,
+  getConfig,
+  resetClientForTests,
+} from "./auth.js";
 import { resetRateLimiterForTests } from "./rate-limit.js";
 import { apiRequest } from "./transport.js";
 import { oauthContext } from "../oauth.js";
 import { DEFAULT_BASE_URL } from "../../constants.js";
+import type { AuthHeader } from "../../types.js";
+
+/** Collapse an auth provider's result (one header or several) to an array. */
+async function headersOf(provider: () => Promise<AuthHeader | AuthHeader[]>): Promise<AuthHeader[]> {
+  const result = await provider();
+  return Array.isArray(result) ? result : [result];
+}
 
 describe("initClient", () => {
   const originalEnv = { ...process.env };
@@ -308,6 +324,35 @@ describe("initClientWithAuth (dynamic auth provider)", () => {
     const url = vi.mocked(fetch).mock.calls[0][0] as string;
     expect(url).toBe("https://example.test/api/application/current-user");
   });
+
+  it("wraps the dynamic provider with the external auth header provider when configured", async () => {
+    process.env.BOOND_AUTH_PROVIDER_URL = "https://gw.test/session";
+    process.env.BOOND_AUTH_PROVIDER_SECRET = "brk";
+    try {
+      initClientWithAuth(async () => ({ name: "Authorization", value: "Bearer OAUTH" }));
+      const fetchMock = vi.fn().mockImplementation((url: string) =>
+        url === "https://gw.test/session"
+          ? Promise.resolve({
+              ok: true,
+              status: 200,
+              json: () => Promise.resolve({ headers: { "X-Delegated": "D1" } }),
+            })
+          : Promise.resolve(successResponse())
+      );
+      vi.stubGlobal("fetch", fetchMock);
+
+      await apiRequest("/application/current-user");
+      const boondCall = vi.mocked(fetch).mock.calls.find((c) => String(c[0]).endsWith("/application/current-user"));
+      expect(boondCall).toBeDefined();
+      const headers = (boondCall?.[1] as RequestInit).headers as Record<string, string>;
+      // The delegated header is used; the OAuth bearer is only the fallback (not used on success).
+      expect(headers["X-Delegated"]).toBe("D1");
+      expect(headers.Authorization).toBeUndefined();
+    } finally {
+      delete process.env.BOOND_AUTH_PROVIDER_URL;
+      delete process.env.BOOND_AUTH_PROVIDER_SECRET;
+    }
+  });
 });
 
 describe("oauthContextAuth", () => {
@@ -371,5 +416,185 @@ describe("oauthContextAuth", () => {
     initClientWithAuth(oauthContextAuth);
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(successResponse()));
     await expect(apiRequest("/application/current-user")).rejects.toThrow(/Bearer/);
+  });
+});
+
+describe("delegatedAuth", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("returns the headers from a 200 { headers } body and sends the secret as a Bearer", async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: () => Promise.resolve({ headers: { "X-A": "1", "X-B": "2" } }),
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const headers = await headersOf(delegatedAuth({ url: "https://gw.test/a", secret: "s3cret", ttlMs: 60_000 }));
+    expect(headers).toEqual([
+      { name: "X-A", value: "1" },
+      { name: "X-B", value: "2" },
+    ]);
+    const options = fetchMock.mock.calls[0][1] as RequestInit;
+    expect((options.headers as Record<string, string>).Authorization).toBe("Bearer s3cret");
+    expect(fetchMock.mock.calls[0][0]).toBe("https://gw.test/a");
+  });
+
+  it("caches within the TTL (one fetch for two calls)", async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: () => Promise.resolve({ headers: { "X-A": "1" } }),
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const provider = delegatedAuth({ url: "https://gw.test/a", secret: "s", ttlMs: 60_000 });
+    await provider();
+    await provider();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("refetches once the TTL has expired", async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: () => Promise.resolve({ headers: { "X-A": "1" } }),
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(1_000);
+
+    const provider = delegatedAuth({ url: "https://gw.test/a", secret: "s", ttlMs: 5_000 });
+    await provider(); // cached until 6_000
+    nowSpy.mockReturnValue(7_000);
+    await provider(); // expired, refetch
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("throws on a non-200 status", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: false, status: 500, json: () => Promise.resolve({}) }));
+    await expect(delegatedAuth({ url: "https://gw.test/a", secret: "s", ttlMs: 1_000 })()).rejects.toThrow(/HTTP 500/);
+  });
+
+  it("throws when the body has no headers object", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({ ok: true, status: 200, json: () => Promise.resolve({ nope: true }) })
+    );
+    await expect(delegatedAuth({ url: "https://gw.test/a", secret: "s", ttlMs: 1_000 })()).rejects.toThrow(/headers/);
+  });
+
+  it("throws on a network error", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("ECONNREFUSED")));
+    await expect(delegatedAuth({ url: "https://gw.test/a", secret: "s", ttlMs: 1_000 })()).rejects.toThrow(
+      "ECONNREFUSED"
+    );
+  });
+});
+
+describe("withFallback", () => {
+  it("returns the primary result when it succeeds and never calls the fallback", async () => {
+    const primary = vi.fn().mockResolvedValue({ name: "X-P", value: "p" });
+    const fallback = vi.fn().mockResolvedValue({ name: "X-F", value: "f" });
+    expect(await withFallback(primary, fallback)()).toEqual({ name: "X-P", value: "p" });
+    expect(fallback).not.toHaveBeenCalled();
+  });
+
+  it("falls back when the primary throws", async () => {
+    const primary = vi.fn().mockRejectedValue(new Error("down"));
+    const fallback = vi.fn().mockResolvedValue({ name: "X-F", value: "f" });
+    expect(await withFallback(primary, fallback)()).toEqual({ name: "X-F", value: "f" });
+    expect(fallback).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("initClient: external auth header provider", () => {
+  const originalEnv = { ...process.env };
+
+  beforeEach(() => {
+    delete process.env.BOOND_USER_TOKEN;
+    delete process.env.BOOND_CLIENT_TOKEN;
+    delete process.env.BOOND_CLIENT_KEY;
+    delete process.env.BOOND_USER;
+    delete process.env.BOOND_PASSWORD;
+    delete process.env.BOOND_AUTH_PROVIDER_URL;
+    delete process.env.BOOND_AUTH_PROVIDER_SECRET;
+    delete process.env.BOOND_AUTH_PROVIDER_TTL_SECONDS;
+    process.env.BOOND_API_TOKEN = "base-token";
+    process.env.BOOND_HTTP_MAX_RETRIES = "0";
+    process.env.BOOND_HTTP_RATE_LIMIT_RPS = "0";
+    resetRateLimiterForTests();
+    resetClientForTests();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    process.env = { ...originalEnv };
+    resetRateLimiterForTests();
+    resetClientForTests();
+  });
+
+  /** Mock fetch: the external provider URL yields `headers`, everything else is a 2xx empty page. */
+  function stubFetch(providerResponse: () => Partial<Response> & { json: () => Promise<unknown> }) {
+    const fetchMock = vi.fn((url: unknown) => {
+      if (String(url) === "https://gateway.test/auth") {
+        return Promise.resolve(providerResponse());
+      }
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        headers: new Headers({ "content-length": "10" }),
+        json: () => Promise.resolve({ data: [] }),
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    return fetchMock;
+  }
+
+  /** Headers of the BoondManager request (not the provider request). */
+  function boondHeaders(fetchMock: ReturnType<typeof stubFetch>): Record<string, string> {
+    const call = fetchMock.mock.calls.find((c) => String(c[0]).includes("/application/current-user"));
+    return (call![1] as RequestInit).headers as Record<string, string>;
+  }
+
+  it("uses the delegated headers when the provider env vars are set", async () => {
+    process.env.BOOND_AUTH_PROVIDER_URL = "https://gateway.test/auth";
+    process.env.BOOND_AUTH_PROVIDER_SECRET = "provider-secret";
+    const fetchMock = stubFetch(() => ({
+      ok: true,
+      status: 200,
+      json: () => Promise.resolve({ headers: { "X-Opaque": "abc", "X-Extra": "def" } }),
+    }));
+    initClient();
+
+    await apiRequest("/application/current-user");
+    const headers = boondHeaders(fetchMock);
+    expect(headers["X-Opaque"]).toBe("abc");
+    expect(headers["X-Extra"]).toBe("def");
+    expect(headers["X-Jwt-Client-Boondmanager"]).toBeUndefined();
+  });
+
+  it("falls back to the built-in auth when the delegated endpoint fails", async () => {
+    process.env.BOOND_AUTH_PROVIDER_URL = "https://gateway.test/auth";
+    process.env.BOOND_AUTH_PROVIDER_SECRET = "provider-secret";
+    const fetchMock = stubFetch(() => ({ ok: false, status: 503, json: () => Promise.resolve({}) }));
+    initClient();
+
+    await apiRequest("/application/current-user");
+    const headers = boondHeaders(fetchMock);
+    expect(headers["X-Jwt-Client-Boondmanager"]).toBe("base-token");
+  });
+
+  it("exposes fallbackAuth on the config when the provider is configured", () => {
+    process.env.BOOND_AUTH_PROVIDER_URL = "https://gateway.test/auth";
+    process.env.BOOND_AUTH_PROVIDER_SECRET = "provider-secret";
+    initClient();
+    expect(getConfig().fallbackAuth).toBeDefined();
+  });
+
+  it("leaves fallbackAuth unset when no provider is configured", () => {
+    initClient();
+    expect(getConfig().fallbackAuth).toBeUndefined();
   });
 });

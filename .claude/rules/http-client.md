@@ -32,6 +32,16 @@ whose body is not JSON names the endpoint instead of surfacing a raw
 `SyntaxError`. A new helper must go through `send()`; if it calls `fetch`
 itself it will diverge the same way.
 
+**Auth providers may return one header or several**, and `send()` applies all
+of them (normalised through `toAuthHeaders()`), keeping the precedence auth
+headers → correlation headers → `options.headers`. This backs the optional
+external auth header provider (see `transports-auth.md`): when `getConfig()`
+exposes a `fallbackAuth` and a response comes back **401**, `send()` switches
+`provider` to `fallbackAuth` once (`usedFallback` guard), logs at `debug`, and
+retries the *same* attempt without spending the retry budget (`attempt--;
+continue;`). It is the only status-code branch added to the send loop — the
+retryability / 429 / timeout / cancellation logic is unchanged.
+
 **Structured logging** (`src/services/logger.ts`): Pino-based logger
 with level control via `LOG_LEVEL` (trace/debug/info/warn/error/fatal)
 and format via `LOG_FORMAT` (json vs pretty). Every HTTP request gets a
